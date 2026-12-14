@@ -1,18 +1,102 @@
 import React, { useState, useEffect } from 'react'
 import Head from 'next/head'
+import { renderSeoMarkup } from '../templates/seoMarkup'
+import { getImageSize, ImageSize } from '../templates/imageSize'
 import {array} from "prop-types";
+
+/**
+ * Внутрішні посилання в контенті (поле content з Постмаксу) → просте <a href="/шлях/">текст</a>.
+ * Внутрішнє = відносний шлях ("/games/", "#anchor") або повний URL на домен сайту
+ * ("https://site.com/games/" → "/games/"). Прибираються target, rel, class та інші атрибути.
+ * Посилання на інші сайти лишаються без змін.
+ */
+function cleanInternalLinks(html: string, siteUrl?: string): string {
+  if (!html || !/<a\b/i.test(html)) return html
+  const host = String(siteUrl || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/^www\./i, '')
+    .replace(/[/?#].*$/, '')
+    .toLowerCase()
+
+  return html.replace(/<a\b([^>]*)>/gi, (tag, attrs: string) => {
+    const hrefMatch = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i)
+    if (!hrefMatch) return tag
+    const href = (hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? '').trim()
+
+    let path: string | null = null
+    if (/^\/(?!\/)/.test(href) || href.startsWith('#')) {
+      path = href
+    } else if (host) {
+      const abs = href.match(/^(?:https?:)?\/\/([^/?#]+)(.*)$/i)
+      const linkHost = abs ? abs[1].toLowerCase().replace(/^www\./, '').replace(/:\d+$/, '') : ''
+      if (abs && linkHost === host) path = abs[2] || '/'
+    }
+    if (path === null) return tag // посилання на інший сайт — без змін
+    if (!path.startsWith('/') && !path.startsWith('#')) path = `/${path}`
+    return `<a href="${path.replace(/"/g, '&quot;')}">`
+  })
+}
+
+/**
+ * Ділить HTML-контент (поле content з Постмаксу) на <section> по H2:
+ * кожен H2 верхнього рівня + усе до наступного H2 → <section>. Контент до першого H2 лишається як є.
+ * H2, вкладені в інші блоки, не чіпаються. <section> без стилів — візуально нічого не змінюється.
+ */
+const H2_SECTION_VOID_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+  'link', 'meta', 'param', 'source', 'track', 'wbr',
+])
+
+function wrapH2Sections(html: string): string {
+  if (!html || !/<h2[\s>]/i.test(html)) return html
+
+  // Позиції H2, що стоять на верхньому рівні контенту (глибина вкладеності 0)
+  const splitPoints: number[] = []
+  const tagRegex = /<!--[\s\S]*?-->|<(\/?)([a-zA-Z][\w:-]*)\b[^>]*?(\/?)>/g
+  let depth = 0
+  let match: RegExpExecArray | null
+
+  while ((match = tagRegex.exec(html)) !== null) {
+    if (match[0].startsWith('<!--')) continue
+    const isClosing = match[1] === '/'
+    const tag = match[2].toLowerCase()
+    const selfClosing = match[3] === '/' || H2_SECTION_VOID_TAGS.has(tag)
+
+    if (isClosing) {
+      depth = Math.max(0, depth - 1)
+    } else {
+      if (tag === 'h2' && depth === 0) splitPoints.push(match.index)
+      if (!selfClosing) depth += 1
+    }
+  }
+
+  if (splitPoints.length === 0) return html
+
+  let result = html.slice(0, splitPoints[0])
+  splitPoints.forEach((start, i) => {
+    const end = i + 1 < splitPoints.length ? splitPoints[i + 1] : html.length
+    result += `<section>${html.slice(start, end)}</section>`
+  })
+  return result
+}
+
 
 interface MediaFile {
   id?: number
   name?: string
   url?: string
+  alt?: string
+  alternativeText?: string
   formats?: any
 }
 
 interface Slot {
   id?: number
   Name?: string
+  name?: string
   logo?: MediaFile | MediaFile[] | string
+  logo_alt?: string
   link?: string
 }
 
@@ -38,7 +122,9 @@ interface MenuItem {
 interface Bonus {
   id?: number
   Name?: string
+  name?: string
   logo?: MediaFile | MediaFile[] | string
+  logo_alt?: string
   link?: string
 }
 
@@ -51,6 +137,8 @@ interface FaqItem {
 interface FooterImage {
   id?: number
   link?: string
+  alt?: string
+  image_alt?: string
   image?: string | MediaFile | MediaFile[] | null
 }
 
@@ -76,7 +164,7 @@ interface CasinoData {
   hero_subtitle?: string
   hero_badge?: string
   cta_text?: string
-  logo?: { url: string; name?: string } | null
+  logo?: { url: string; name?: string; alt?: string; alternativeText?: string } | null
   accent_color?: string
   tagline?: string
   features_list?: string
@@ -95,6 +183,7 @@ interface CasinoData {
   secondary_background?: string
   button_background?: string
   button_text?: string
+  button_text_color?: string
   text_color?: string
   color_highlight_text?: string
   color_main_btn_text?: string
@@ -104,7 +193,9 @@ interface CasinoData {
   
   // Repeatable components
   Slots?: Slot[]
+  slots?: Slot[]
   Bonuses?: Bonus[]
+  bonuses?: Bonus[]
   header_menu?: MenuItem[]
   footer_menu?: MenuItem[]
   footer_images?: FooterImage[]
@@ -146,7 +237,7 @@ const styles = `
   }
 
   /* Header Styles */
-  header {
+  .site-header {
     position: sticky;
     top: 0;
     z-index: 50;
@@ -225,7 +316,7 @@ const styles = `
 
   .btn-primary {
     background: var(--button-bg);
-    color: var(--primary-foreground);
+    color: var(--button-text-color);
   }
 
   .btn-primary:hover {
@@ -316,12 +407,12 @@ const styles = `
     color: var(--primary);
   }
 
-  footer .nav-content {
+  .site-footer .nav-content {
     padding: 1rem 0;
     font-size: 0.875rem;
   }
 
-  footer .nav-link {
+  .site-footer .nav-link {
     font-size: 0.875rem;
   }
 
@@ -362,7 +453,7 @@ const styles = `
   }
   
   .hero-background{
-    background: #00000070;
+    background: rgba(0, 0, 0, 0.75);
     padding: 1.5rem;
     border-radius: 1rem;
     margin-bottom:1rem;
@@ -380,8 +471,8 @@ const styles = `
 
   .hero-badge {
     display: inline-block;
-    background: color-mix(in srgb, var(--primary) 40%, transparent);
-    color: var(--muted-foreground);
+    background: rgba(0, 0, 0, 0.8);
+    color: var(--primary);
     padding: 0.25rem 1rem;
     border-radius: 9999px;
     font-size: 0.875rem;
@@ -429,22 +520,32 @@ const styles = `
 
   /* Slots Section */
   .slots-section {
-    padding: 4rem 0;
+    padding: 2rem 0 4rem;
     background: var(--background);
   }
   
  .slot-background {
-    background: #00000070;
+    width: 100%;
+    height: 100%;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
     padding: 1rem;
     gap: 1rem;
-    border-radius: 1rem;
+    text-align: center;
+}
+
+  .slot-play-btn {
+    background: transparent;
+    box-shadow: none;
+    font-size: 2.5rem;
+    line-height: 1;
+    padding: 0;
 }
 
   .section-title {
+    line-height: 1.25;
     text-align: center;
     font-size: 2rem;
     font-weight: 700;
@@ -506,6 +607,7 @@ const styles = `
   }
 
   .slot-image {
+    display: block;
     width: 100%;
     aspect-ratio: 1;
     object-fit: cover;
@@ -514,7 +616,7 @@ const styles = `
   .slot-overlay {
     position: absolute;
     inset: 0;
-    background: hsla(var(--background), 0.8);
+    background: rgba(0, 0, 0, 0.7);
     opacity: 0;
     transition: opacity 0.3s;
     display: flex;
@@ -529,14 +631,14 @@ const styles = `
   }
 
   .slot-name {
-    color: var(--primary);
+    color: #fff;
     font-weight: 700;
     font-size: 1.125rem;
   }
 
   /* Bonuses Section */
   .bonuses-section {
-    padding: 4rem 0;
+    padding: 2rem 0 4rem;
     background: var(--secondary);
   }
 
@@ -618,16 +720,18 @@ const styles = `
   }
 
   .content-wrapper {
-    max-width: 56rem;
+    max-width: none;
     margin: 0 auto;
+    padding: 0 2rem; /* aligned with .slots-grid / .bonuses-grid */
     color: var(--foreground);
-    line-height: 1.8;
-    font-size: 1.125rem;
+    line-height: 1.5;
+    font-size: 1rem;
   }
 
   .content-wrapper h1, .content-wrapper h2, .content-wrapper h3, .content-wrapper h4 {
+    line-height: 1.25;
     color: var(--primary);
-    margin: 2rem 0 1rem;
+    margin: 1.5rem 0 0.75rem;
     font-weight: 700;
     text-align: center;
   }
@@ -637,10 +741,10 @@ const styles = `
   .content-wrapper h3 { font-size: 1.5rem; }
 
   .content-wrapper p {
-    margin-bottom: 1.5rem;
+    margin-bottom: 1rem;
     color: var(--muted-foreground);
-    line-height: 1.75rem;
-    font-size: 1.125rem;
+    line-height: 1.5;
+    font-size: 1rem;
     font-weight: 200;
   }
 
@@ -653,6 +757,12 @@ const styles = `
     opacity: 0.8;
   }
 
+  /* Внутрішня перелінковка — кольором заголовків */
+  .content-wrapper a[href^="/"],
+  .content-wrapper a[href^="#"] {
+    color: var(--primary);
+  }
+
   .content-wrapper img {
     display: block;
     max-width: 100%;
@@ -662,8 +772,8 @@ const styles = `
   }
 
   .content-wrapper ul, .content-wrapper ol {
-    margin: 1.5rem 0;
-    padding-left: 2rem;
+    margin: 1rem 0;
+    padding-left: 1.25rem;
     color: var(--muted-foreground);
   }
 
@@ -671,7 +781,7 @@ const styles = `
     width: 100%;
     border-collapse: separate;
     border-spacing: 0;
-    margin: 1.5rem 0;
+    margin: 1rem 0;
     background: var(--background);
     border-radius: 10px;
     overflow: hidden;
@@ -713,7 +823,7 @@ const styles = `
  
 
   .content-wrapper li {
-    margin-bottom: 0.5rem;
+    margin-bottom: 0.25rem;
   }
 
   .content-wrapper blockquote {
@@ -732,6 +842,7 @@ const styles = `
   } 
   
   .faq-title {
+    line-height: 1.25;
     font-size: 2rem;
     font-weight: 700;
     color: var(--primary);
@@ -802,7 +913,7 @@ const styles = `
 
 
   /* Footer */
-  footer {
+  .site-footer {
     background: var(--secondary);
     border-top: 1px solid var(--border);
     padding: 2rem 0 7rem 0;
@@ -1001,13 +1112,33 @@ const styles = `
   }
 
   /* Responsive */
+  /* Tablets: slots 2 per row instead of 3+1 */
+  @media (max-width: 1100px) {
+    .slots-grid { grid-template-columns: repeat(2, 1fr); }
+  }
+
+  /* Mobile: side paddings halved */
+  @media (max-width: 768px) {
+    .container { padding: 0 0.5rem; }
+    .slots-grid, .bonuses-grid, .content-wrapper { padding: 0 1rem; }
+    .hero-background { padding: 1.5rem 0.75rem; }
+    .slider-btn-left { left: -0.5rem; }
+    .slider-btn-right { right: -0.5rem; }
+    .slider-btn { display: none; } /* cards stack, all shown */
+  }
+
+  /* Desktop: show only the current slider window */
+  @media (min-width: 769px) {
+    .slider-item-hidden { display: none !important; }
+  }
+
   @media (max-width: 768px) {
     html,
     body {
       overflow-x: hidden;
     }
 
-    header {
+    .site-header {
       position: fixed;
       top: 0;
       left: 0;
@@ -1016,7 +1147,7 @@ const styles = `
       z-index: 6000;
     }
 
-    header + * {
+    .site-header + * {
       margin-top: 150px;
     }
 
@@ -1123,12 +1254,15 @@ const styles = `
     }
 
     .hero-section {
-      padding:2rem;
+      padding: 2rem 1rem;
     }
 
-    .slots-grid,
-    .bonuses-grid {
+    .slots-grid {
       grid-template-columns: repeat(2, 1fr);
+    }
+
+    .bonuses-grid {
+      grid-template-columns: 1fr;
     }
     .bonus-card {
       min-height: 220px;
@@ -1187,7 +1321,13 @@ const styles = `
     }
   }
 `;
-export default function TupchiyTemplate() {
+export async function getStaticProps() {
+  const data = require('../data.json')
+  const logoSize = await getImageSize(data.logo, data)
+  return { props: { logoSize } }
+}
+
+export default function TupchiyTemplate({ logoSize = null }: { logoSize?: ImageSize | null }) {
   const data: CasinoData = require('../data.json')
   const htmlHeadContent = data.html_head || data.htmlHead || '';
   const extractMetaDescription = (html: string): string => {
@@ -1268,6 +1408,7 @@ export default function TupchiyTemplate() {
   const buttonBackground = data.button_background || '#f59e0b' // default amber
   const ctaBackground = data.cta_background || buttonBackground
   const buttonText = data.button_text || '#1a202c' // default dark
+  const buttonTextColor = data.button_text_color || data.button_text || '#1a202c'
   const textColor = data.text_color || '#f7fafc' // default light
   const colorHighlightText = data.color_highlight_text || '#f59e0b'
   const colorMainBtnText = data.color_main_btn_text || 'fff'
@@ -1296,7 +1437,8 @@ export default function TupchiyTemplate() {
   const siteName = data.site_name || data.name || 'LuckySpin'
   const heroTitle = data.hero_title || 'Get 200% Bonus'
   const heroSubtitle = data.hero_subtitle || 'Up to €1,000 + 100 Free Spins'
-  const heroBadge = data.hero_badge || '🎰 Welcome Bonus'
+  const dataHeroBadge = Object.prototype.hasOwnProperty.call(data, 'heroBadge') ? data.heroBadge : data.hero_badge
+  const heroBadge = typeof dataHeroBadge === 'string' ? dataHeroBadge.trim() : ''
   const ctaText = data.cta_text || 'Play Now'
   const popupText = data.popup_text || '🎁 Welcome Bonus: 100% up to $500 + 200 Free Spins!'
   // New variable
@@ -1334,14 +1476,20 @@ export default function TupchiyTemplate() {
       --button-bg: ${buttonBackground};
       --cta-bg: ${ctaBackground};
       --button-text: ${buttonText};
+      --button-text-color: ${buttonTextColor};
       --color-main-btn: ${colorMainBtnText};
     }
   `;
 
   // Mock slots data if not provided
-  const slots = data.Slots && data.Slots.length > 0 ? data.Slots : []
+  const slots = Array.isArray(data.Slots) && data.Slots.length > 0
+      ? data.Slots
+      : Array.isArray(data.slots) ? data.slots : []
 
-  const bonuses = data.Bonuses && data.Bonuses.length > 0 ? data.Bonuses : []
+  const dataBonusFallbacks = Array.isArray(data.bonuses) ? data.bonuses : []
+  const bonuses = Array.isArray(data.Bonuses) && data.Bonuses.length > 0
+      ? data.Bonuses
+      : dataBonusFallbacks
 
   useEffect(() => {
     const handleScroll = () => {
@@ -1388,55 +1536,58 @@ export default function TupchiyTemplate() {
     if (typeof media === 'object' && 'url' in media) return media.url || ''
     return ''
   }
+  const getMediaAlt = (media?: MediaFile | MediaFile[] | string | null, fallback = '') => {
+    if (!media) return fallback
+    if (typeof media === 'string') return fallback
+    if (Array.isArray(media)) return getMediaAlt(media[0], fallback)
+    return media.alt || media.alternativeText || media.name || fallback
+  }
+
+  const getSlotDisplayName = (slot: Slot, fallbackIndex: number) => {
+    const rawName = slot.logo_alt || slot.Name || slot.name || `Slot ${fallbackIndex + 1}`
+    const trimmedName = rawName.trim()
+    return trimmedName ? `${trimmedName.charAt(0).toUpperCase()}${trimmedName.slice(1)}` : `Slot ${fallbackIndex + 1}`
+  }
   const footerImages = (Array.isArray(data.footer_images) ? data.footer_images : data.footerImages || [])
-      .map((item) => ({
+      .map((item, index) => ({
         ...item,
         imageUrl: getMediaUrl(item.image || undefined),
+        imageAlt: item.alt || item.image_alt || getMediaAlt(item.image || undefined, `Footer certification ${index + 1}`),
       }))
       .filter((item) => item.imageUrl)
 
     const backgroundImage = getMediaUrl(data.main_background_img);
 
 
-  useEffect(() => {
-    if (data.faq_schema && typeof document !== 'undefined') {
-      const faqSchema = {
-        "@context": "https://schema.org",
-        "@type": "FAQPage",
-        "mainEntity": faqs.map(({ question, answer }) => ({
-          "@type": "Question",
-          "name": question,
-          "acceptedAnswer": { "@type": "Answer", "text": answer }
-        }))
-      };
-
-      const script = document.createElement("script");
-      script.type = "application/ld+json";
-      script.text = JSON.stringify(faqSchema);
-      document.head.appendChild(script);
-
-
-      return () => {
-        document.head.removeChild(script);
-      };
-    }
-  }, [faqs, data.faq_schema]);
 
 
   return (
     <>
       <Head>
+        <meta charSet="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
         <title>{pageSeoTitle || data.site_name || data.name}</title>
         {metaDescription && <meta name="description" content={metaDescription} />}
         <meta
             name="robots"
             content={data.allow_indexing ? 'index,follow' : 'noindex,nofollow'}
         />
-        <meta charSet="utf-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1" />
 
         {/* Вставка всіх тегів з html_head */}
         {htmlHeadContent && renderHeadTags(htmlHeadContent)}
+        {renderSeoMarkup({
+          data,
+          isHomepage: true,
+          title: pageSeoTitle || data.site_name || data.name,
+          description: metaDescription,
+          h1: heroTitle,
+          logoSize,
+          lang: data.language_code,
+          image: data.main_background_img || data.heroImage || data.hero_image,
+          htmlHead: htmlHeadContent,
+          faqs,
+          faqSchema: Boolean(data.faq_schema),
+        })}
       </Head>
 
 
@@ -1445,12 +1596,12 @@ export default function TupchiyTemplate() {
 
       <div>
         {/* Header */}
-        <header>
+        <header className="site-header">
           <div className="container">
             <div className="header-content">
               <div className="logo">
                 <a href={normalizeUrl(urlSite)}>
-                  <img src={getMediaUrl(data.logo)} alt={siteName} className="logo-image"/>
+                  <img src={getMediaUrl(data.logo)} alt={getMediaAlt(data.logo, siteName)} className="logo-image"/>
                 </a>
               </div>
               <nav className={`nav-bar ${isMobileMenuOpen ? 'open' : ''}`}>
@@ -1540,9 +1691,7 @@ export default function TupchiyTemplate() {
           </div>
         </header>
 
-
-
-
+        <main>
         {/* Hero Banner */}
         <section
             id="home"
@@ -1558,7 +1707,7 @@ export default function TupchiyTemplate() {
           <div className="hero-overlay"></div>
           <div className="container">
             <div className="hero-content">
-              <span className="hero-badge">{heroBadge}</span>
+              {heroBadge && <span className="hero-badge">{heroBadge}</span>}
               <div className="hero-background">
                 <h1 className="hero-title">
                   <span className="hero-accent">{heroTitle}</span>
@@ -1591,6 +1740,7 @@ export default function TupchiyTemplate() {
                     </h2>
                 )}
                 <div className="slider-container">
+                  {slots.length > visibleSlots && (
                   <button
                       onClick={handleSlotPrev}
                       disabled={slotStartIndex === 0}
@@ -1600,14 +1750,18 @@ export default function TupchiyTemplate() {
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
                     </svg>
                   </button>
+                  )}
 
                   <div className="slots-grid">
-                    {slots.slice(slotStartIndex, slotStartIndex + visibleSlots).map((slot, index) => {
+                    {slots.map((slot, slotIndex) => {
+                      const index = slotIndex
+                      const isSlotHidden = slotIndex < slotStartIndex || slotIndex >= slotStartIndex + visibleSlots
                       const logoUrl = getLogoUrl(slot)
+                      const slotName = getSlotDisplayName(slot, slotIndex)
                       return (
-                          <div key={slot.id || index} className="slot-card">
+                          <div key={slot.id || index} className={`slot-card${isSlotHidden ? ' slider-item-hidden' : ''}`}>
                             {logoUrl ? (
-                                <img src={logoUrl} alt={slot.Name || `Slot ${index + 1}`} className="slot-image" />
+                                <img src={logoUrl} alt={slot.logo_alt || getMediaAlt(slot.logo, slotName)} className="slot-image" />
                             ) : (
                                 <div className="slot-image" style={{ background: 'linear-gradient(135deg, #1e293b 0%, #0f172a 100%)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '3rem' }}>
                                   🎰
@@ -1615,9 +1769,9 @@ export default function TupchiyTemplate() {
                             )}
                             <div className="slot-overlay">
                               <div className="slot-background">
-                                <span className="slot-name">{slot.Name || `Slot ${index + 1}`}</span>
-                                <button className="btn btn-primary" onClick={() => slot.link && (window.location.href = slot.link)}>
-                                  Play
+                                <span className="slot-name">{slotName}</span>
+                                <button className="btn btn-primary slot-play-btn" aria-label="Play" onClick={() => slot.link && (window.location.href = slot.link)}>
+                                  ▶️
                                 </button>
                               </div>
                             </div>
@@ -1626,6 +1780,7 @@ export default function TupchiyTemplate() {
                     })}
                   </div>
 
+                  {slots.length > visibleSlots && (
                   <button
                       onClick={handleSlotNext}
                       disabled={slotStartIndex >= slots.length - visibleSlots}
@@ -1635,6 +1790,7 @@ export default function TupchiyTemplate() {
                       <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
                     </svg>
                   </button>
+                  )}
                 </div>
               </div>
             </section>
@@ -1650,6 +1806,7 @@ export default function TupchiyTemplate() {
             </h2>
             )}
             <div className="slider-container">
+              {bonuses.length > visibleBonuses && (
               <button
                 onClick={handleBonusPrev}
                 disabled={bonusStartIndex === 0}
@@ -1659,18 +1816,23 @@ export default function TupchiyTemplate() {
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
                 </svg>
               </button>
+              )}
 
               <div className="bonuses-grid">
-                {bonuses.slice(bonusStartIndex, bonusStartIndex + visibleBonuses).map((bonus, index) => {
+                {bonuses.map((bonus, bonusIndex) => {
+                  const index = bonusIndex
+                  const isBonusHidden = bonusIndex < bonusStartIndex || bonusIndex >= bonusStartIndex + visibleBonuses
+                  const fallbackBonus = dataBonusFallbacks[bonusIndex]
                   const bonusLogo = getMediaUrl(bonus.logo)
+                  const bonusName = bonus.Name || bonus.name || fallbackBonus?.Name || fallbackBonus?.name || `Bonus ${bonusIndex + 1}`
 
                   return (
-                      <div key={bonus.id || index} className="bonus-card">
+                      <div key={bonus.id || index} className={`bonus-card${isBonusHidden ? ' slider-item-hidden' : ''}`}>
                         <div className="bonus-header">
                           {bonusLogo ? (
                               <img
                                   src={bonusLogo}
-                                  alt={bonus.Name || `Bonus ${index + 1}`}
+                                  alt={bonus.logo_alt || getMediaAlt(bonus.logo, bonusName)}
 
                               />
                           ) : (
@@ -1681,7 +1843,7 @@ export default function TupchiyTemplate() {
                         </div>
 
                         <div className="bonus-content">
-                          <h3 className="bonus-name">{bonus.Name || `Bonus ${index + 1}`}</h3>
+                          <h3 className="bonus-name">{bonusName}</h3>
 
                           <button
                               className="btn btn-primary"
@@ -1696,6 +1858,7 @@ export default function TupchiyTemplate() {
                 })}
               </div>
 
+              {bonuses.length > visibleBonuses && (
               <button
                 onClick={handleBonusNext}
                 disabled={bonusStartIndex >= bonuses.length - visibleBonuses}
@@ -1705,6 +1868,7 @@ export default function TupchiyTemplate() {
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
                 </svg>
               </button>
+              )}
             </div>
           </div>
         </section>
@@ -1714,7 +1878,7 @@ export default function TupchiyTemplate() {
         {processedContent && (
           <section className="content-section">
             <div className="container">
-              <div className="content-wrapper" dangerouslySetInnerHTML={{ __html: processedContent }} />
+              <div className="content-wrapper" dangerouslySetInnerHTML={{ __html: wrapH2Sections(cleanInternalLinks(processedContent, data.url || data.name)) }} />
             </div>
           </section>
         )}
@@ -1780,14 +1944,16 @@ export default function TupchiyTemplate() {
             </section>
         )}
 
+        </main>
+
         {/* Footer */}
-        <footer>
+        <footer className="site-footer">
           <div className="container">
             <div className="footer-content">
               <div className="footer-top">
                 <div className="logo">
                   <a href={normalizeUrl(urlSite)}>
-                    <img src={getMediaUrl(data.logo)} alt={siteName} className="logo-image"/>
+                    <img src={getMediaUrl(data.logo)} alt={getMediaAlt(data.logo, siteName)} className="logo-image"/>
                   </a>
                 </div>
 
@@ -1803,7 +1969,7 @@ export default function TupchiyTemplate() {
                           >
                             <img
                                 src={item.imageUrl}
-                                alt={`Footer certification ${index + 1}`}
+                                alt={item.imageAlt}
                                 className="footer-certification-image"
                             />
                           </a>
@@ -1867,7 +2033,7 @@ export default function TupchiyTemplate() {
                   <div className="logo">
                     <img
                         src={getMediaUrl(data.popup_logo)}
-                        alt="Logo"
+                        alt={getMediaAlt(data.popup_logo, 'Logo')}
                         className="logo-image"
                     />
                   </div>
